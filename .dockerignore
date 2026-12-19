@@ -1,0 +1,4 @@
+# The docker build context only needs the Dockerfile and the patches.
+*
+!Dockerfile
+!patches/

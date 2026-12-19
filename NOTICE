@@ -1,0 +1,22 @@
+NOTICE
+
+This repository (strix-halo-mistral-nano) is an unofficial community recipe.
+It is not affiliated with or endorsed by Mistral AI, NVIDIA, AMD, the vLLM
+project, Docker, or Hugging Face.
+
+It contains no model weights. `scripts/prepare.sh` downloads third-party
+artifacts at runtime:
+
+- Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview weights: Mistral 5
+  Ecosystem Open-Weight License. See MODEL_LICENSE.md and
+  https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+- The `vllm/vllm-openai-rocm` container image and the vLLM software inside
+  it: Apache-2.0 (vLLM) and the respective ROCm/torch/triton licenses.
+  https://github.com/vllm-project/vllm
+- The patch in patches/ is a transcription of the code changes of
+  vllm-project/vllm#75856 (Apache-2.0), by tao12345666333 with bradAGI,
+  adapted from bradAGI's ROCm branch of mistral/Mistral5-NemoChonk-Preview.
+- The `hf` CLI (huggingface_hub) and `uv`: Apache-2.0 / MIT respectively.
+
+Performance numbers quoted in README.md are attributed to their sources
+(vLLM PR #75856 measurements); numbers produced by eval/ are the user's own.

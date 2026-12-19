@@ -1,0 +1,86 @@
+# Mistral 5 Nano (NemoChonk 95B-A7B) on one AMD Strix Halo — vLLM recipe
+
+Serve [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+(95B total / 6.7B active, 1M context, MXFP4/MXFP8) on a single
+Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, 128 GB) with **vLLM**:
+continuous batching, OpenAI API, tool calling, reasoning effort, MTP
+speculative decoding and compile-accelerated decode — in the official
+`vllm/vllm-openai-rocm` container plus a ~54-line patch that turns on the
+Mistral 5 ROCm path ([vllm#75856](https://github.com/vllm-project/vllm/pull/75856),
+validated upstream on MI300X: 127.7 tok/s single-stream, 439.6 tok/s at 16
+concurrent, GSM8K 97.1%).
+
+A recipe by [Infersec](https://infersec.ai).
+
+## Requirements
+
+- AMD Strix Halo, 128 GB (Ryzen AI Max+ 395 / Radeon 8060S, gfx1151)
+- Linux with the amdgpu driver, Docker, ~105 GB free disk
+- Your user in the `docker` group and the group owning `/dev/kfd`
+  (usually `video`/`render`; the scripts check)
+
+## Run it
+
+```bash
+git clone https://github.com/Infersec/recipe-mistral-5-nano-strix-halo.git
+cd recipe-mistral-5-nano-strix-halo
+
+scripts/prepare.sh               # once: host check, build the image, download 63.3 GB of weights
+scripts/prepare.sh --apply-gtt   # only if prepare says so: raise GTT to ~124 GiB (sudo, reboot)
+scripts/start.sh                 # serve on :8000, model id 'nemochonk-nano'
+scripts/stop.sh                  # clean stop — container removed, verified
+```
+
+First start takes up to ~30 min (63 GB load + torch.compile); warm restarts
+are minutes. While running, `scripts/start.sh` doubles as a status view.
+
+```bash
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "nemochonk-nano",
+  "messages": [{"role": "user", "content": "How many primes are there below 100?"}],
+  "reasoning_effort": "low", "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}'
+```
+
+## Knobs (environment variables)
+
+| Env | Default | |
+| --- | --- | --- |
+| `PORT` | `8000` | OpenAI endpoint |
+| `CTX` | `131072` | context length (`--max-model-len`) |
+| `MAXSEQS` | `16` | concurrent sequences — the parallelism knob |
+| `GMU` | `0.85` | fraction of GPU memory vLLM may use |
+| `MTP` | `1` | MTP speculative decoding (`0` to disable) |
+| `COMPILATION` | `1` | torch.compile + decode graphs (`0` = eager) |
+| `BASE_IMAGE` | `…rocm:nightly` | pin with `…@sha256:<digest>` |
+
+## Test and measure
+
+```bash
+eval/suite.sh                          # smoke + single-stream bench + 4-client concurrency
+CLIENTS=16 eval/suite.sh               # push the batch
+python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/s
+```
+
+## Notes
+
+- **What the patch does** (baked into the image at build time, verified,
+  fails loudly on drift): registers the `mistral5` quantization on ROCm and
+  routes the model's GDP attention, DSA sparse-MQA/indexer and MoE experts
+  to their arch-agnostic Triton kernels — the same path validated on
+  MI300X/gfx942, MI355X/gfx950 and R9700/gfx1201. See `patches/README.md`.
+- **Status on gfx1151**: every ingredient is validated on sibling arches and
+  the official image builds for gfx1151, but nobody has published gfx1151
+  numbers for this model yet — treat your first `scripts/start.sh` as the
+  validation run and record it in `results/`. Decode is memory-bound
+  (~256 GB/s LPDDR5X): expect ~20-30 tok/s single-stream; batching is where
+  vLLM pays off.
+- AITER stays off (`VLLM_ROCM_USE_AITER=0`): no `fp8_mqa_logits` variant for
+  Nano's 4 indexer heads. Vision input is experimental on this path.
+- The container is `docker run -d --rm`; start/stop leave nothing behind.
+  Server log: `runtime/logs/serve_latest.log`.
+- Weights: Mistral 5 Ecosystem Open-Weight License (`MODEL_LICENSE.md`);
+  this repo ships no weights. Scripts and patches: MIT.
+
+---
+
+More recipes and tooling from [Infersec](https://infersec.ai).
