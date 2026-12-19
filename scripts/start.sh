@@ -7,7 +7,7 @@
 # exiting — nothing dangles, ever.
 #
 # Env overrides (see scripts/common.sh): PORT CTX GMU MAXSEQS MTP MTP_TOKENS
-#   COMPILATION WAIT API_KEY SERVED_NAME CONTAINER_NAME IMAGE_NAME
+#   COMPILATION WAIT API_KEY SERVED_NAME CONTAINER_NAME IMAGE_NAME MODEL_DIR
 #
 # Extra `vllm serve` flags can be passed after `--`:
 #   ./scripts/start.sh -- --enforce-eager
@@ -60,6 +60,36 @@ gtt=$(gtt_total)
 if [ "$gtt" -gt 0 ] && [ "$gtt" -lt $((GTT_MIN_GIB * 1024 * 1024 * 1024)) ]; then
     die "GPU sees only $(human_bytes "$gtt") of memory (GTT). The MXFP4/MXFP8 weights
 alone need ~59 GiB. Raise GTT to ~124 GiB: scripts/prepare.sh --apply-gtt (then reboot)."
+fi
+
+# Weights must be disk-backed: GTT is the same physical DRAM as CPU RAM on
+# this APU. A tmpfs checkpoint double-counts ~59 GiB — the GPU pins ~60 GiB
+# for the model, the tmpfs copy holds ~59 GiB, and the host OOM-killer
+# SIGKILLs the engine mid-startup (observed: EngineCore -9 right after
+# torch.compile, with the allocator still reporting tens of GiB "free" GTT).
+if is_ram_backed "$MODEL_DIR"; then
+    die "weights are on a RAM-backed filesystem ($(fs_type_of "$MODEL_DIR")): $MODEL_DIR
+
+GTT and CPU RAM are the same DRAM on Strix Halo: serving the ~59 GiB
+checkpoint from tmpfs plus the ~60 GiB the GPU pins for the model exceeds
+physical RAM, and the engine is OOM-killed during startup. Put the weights
+on disk:
+
+  MODEL_DIR=/path/on/disk scripts/prepare.sh
+
+or unset MODEL_DIR and let the recipe pick a disk-backed default
+(~/.local/share/nemochonk or /var/tmp/nemochonk when the repo is on tmpfs)."
+fi
+
+# vLLM pins up to GMU * GTT of the same DRAM the host uses — sanity-check
+# that the host can actually back it before a multi-minute load.
+if [ "$gtt" -gt 0 ]; then
+    avail_ram_kb=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
+    need_ram_kb=$(awk -v g="$gtt" -v m="$GMU" 'BEGIN { printf "%.0f", g * m / 1024 }')
+    if [ "${avail_ram_kb:-0}" -lt "$need_ram_kb" ]; then
+        warn "only $((avail_ram_kb / 1024 / 1024)) GiB RAM available, but vLLM may pin up to $((need_ram_kb / 1024 / 1024)) GiB (GMU=$GMU of $(human_bytes "$gtt") GTT)."
+        warn "Free RAM (tmpfs usage? other big processes?) or lower GMU — otherwise the engine will be OOM-killed mid-startup."
+    fi
 fi
 
 # --- build the vllm serve command ---------------------------------------------

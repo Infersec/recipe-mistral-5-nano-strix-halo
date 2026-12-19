@@ -93,9 +93,26 @@ for grp in $(echo "$render_group $kfd_group" | tr ' ' '\n' | sort -u); do
 done
 [ -e /dev/kfd ] && ok "/dev/kfd present (compute)" || warn2 "/dev/kfd missing."
 
-free_gib=$(( $(df -P -k "$NEMO_HOME" | tail -1 | awk '{print $4}') / 1024 / 1024 ))
-[ "$free_gib" -ge 70 ] && ok "Disk: ${free_gib} GiB free under $NEMO_HOME (need ~70 for weights; the image needs ~39 more)" \
-                      || warn2 "Disk: only ${free_gib} GiB free under $NEMO_HOME (weights 63.3 GB)."
+# Weights location: must be disk-backed (RAM-backed = OOM-killed server at
+# startup; see common.sh). MODEL_DIR_SOURCE=relocated means common.sh already
+# moved the default off a RAM-backed repo; env means the user chose it, and we
+# hold explicit overrides to the same standard.
+if [ "$MODEL_DIR_SOURCE" = "relocated" ]; then
+    ok "weights: repo is on $(fs_type_of "$REPO_ROOT") (RAM-backed) — default moved to $MODEL_DIR"
+else
+    ok "weights: $MODEL_DIR"
+fi
+if is_ram_backed "$MODEL_DIR"; then
+    miss "weights dir is RAM-backed ($(fs_type_of "$MODEL_DIR")): $MODEL_DIR"
+    die "On Strix Halo the GPU's memory (GTT) is the same physical DRAM as CPU RAM:
+a ~59 GiB tmpfs checkpoint plus the ~60 GiB the GPU pins for the model exceeds
+physical RAM — the host OOM-killer SIGKILLs the engine during startup. Put the
+checkpoint on a disk-backed path: set MODEL_DIR, or drop the override and let
+the recipe choose (tried: ~/.local/share/nemochonk, /var/tmp/nemochonk)."
+fi
+free_gib=$(( $(df -P -k "$MODEL_DIR" | tail -1 | awk '{print $4}') / 1024 / 1024 ))
+[ "$free_gib" -ge 70 ] && ok "Disk: ${free_gib} GiB free for the checkpoint at $MODEL_DIR (needs ~63.3 GB; the image needs ~39 GB more in docker's own storage)" \
+                      || warn2 "Disk: only ${free_gib} GiB free at $MODEL_DIR (checkpoint 63.3 GB)."
 
 # --- optional: raise GTT via kernel boot args ----------------------------------
 if [ "$APPLY_GTT" -eq 1 ]; then
@@ -172,7 +189,7 @@ fi
 
 # =============================================================================
 log ""
-log "== 3/3 checkpoint ($MODEL_REPO, ~63.3 GB) =="
+log "== 3/3 checkpoint ($MODEL_REPO, ~63.3 GB → $MODEL_DIR) =="
 # =============================================================================
 FILES=(
     consolidated-00001-of-00004.safetensors
@@ -184,21 +201,47 @@ FILES=(
     tekken.json
 )
 
-verify_weights() {   # → 0 if all present + hashes ok
-    [ -f "$MODEL_DIR/params.json" ] || return 1
-    [ -f "$MODEL_DIR/tekken.json" ] || return 1
+verify_weights_at() {   # → 0 if all files present + hashes ok in dir $1
+    local d=$1
+    [ -f "$d/params.json" ] || return 1
+    [ -f "$d/tekken.json" ] || return 1
     local failed=0 sha name
     while read -r sha name; do
         [ -n "${sha:-}" ] || continue
-        [ -f "$MODEL_DIR/$name" ] || { failed=1; continue; }
-        echo "$sha  $MODEL_DIR/$name" | sha256sum -c --status >/dev/null 2>&1 || failed=1
+        [ -f "$d/$name" ] || { failed=1; continue; }
+        echo "$sha  $d/$name" | sha256sum -c --status >/dev/null 2>&1 || failed=1
     done < "$REPO_ROOT/scripts/weights.sha256"
     return "$failed"
 }
+verify_weights() { verify_weights_at "$MODEL_DIR"; }
+
+# Older layouts kept the checkpoint inside the repo. If the weights default
+# was relocated off a RAM-backed repo (see common.sh), carry an existing
+# verified checkpoint over instead of re-downloading 63.3 GB.
+relocate_legacy_checkpoint() {
+    [ -n "${LEGACY_MODEL_DIR:-}" ] || return 1
+    [ "$LEGACY_MODEL_DIR" != "$MODEL_DIR" ] || return 1
+    verify_weights_at "$LEGACY_MODEL_DIR" 2>/dev/null || return 1
+    log "  verified checkpoint found at $LEGACY_MODEL_DIR — moving it to $MODEL_DIR"
+    log "  (cross-filesystem move: ~59 GiB copy, a few minutes; no re-download)"
+    mkdir -p "$(dirname "$MODEL_DIR")"
+    mv -T "$LEGACY_MODEL_DIR" "$MODEL_DIR" || return 1
+    rmdir "$(dirname "$LEGACY_MODEL_DIR")" 2>/dev/null || true
+    verify_weights || die "checkpoint damaged in transit — delete $MODEL_DIR and re-run scripts/prepare.sh"
+    return 0
+}
 
 if verify_weights; then
-    ok "checkpoint already present and verified"
+    ok "checkpoint already present and verified at $MODEL_DIR"
+elif relocate_legacy_checkpoint; then
+    ok "checkpoint relocated and verified at $MODEL_DIR"
 else
+    # Any unverified leftovers from the legacy (possibly RAM-backed) location
+    # would keep double-counting DRAM while serving — drop them.
+    if [ -n "${LEGACY_MODEL_DIR:-}" ] && [ -e "$LEGACY_MODEL_DIR" ]; then
+        warn "removing unverified checkpoint remains at $LEGACY_MODEL_DIR (RAM-backed)"
+        rm -rf "$LEGACY_MODEL_DIR"
+    fi
     log "  downloading into $MODEL_DIR ..."
     # downloader: hf CLI (auto-installed into a private venv) or curl
     HF_BIN=""
@@ -255,6 +298,11 @@ else
     [ "$verify_failed" = "0" ] || die "verification failed"
     ok "checkpoint downloaded and verified"
 fi
+
+# huggingface_hub download scratch (xet chunks / resume metadata) inside the
+# local dir is dead weight once the hashes check out — remove it so the
+# checkpoint footprint stays a single verified copy.
+rm -rf "$MODEL_DIR/.cache"
 
 # =============================================================================
 log ""

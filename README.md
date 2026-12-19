@@ -31,6 +31,12 @@ scripts/start.sh                 # serve on :8000, model id 'nemochonk-nano'
 scripts/stop.sh                  # clean stop — container removed, verified
 ```
 
+Cloned the repo under `/tmp` (or anywhere tmpfs)? The scripts notice and park
+the ~59 GiB checkpoint on real disk automatically (`~/.local/share/nemochonk`
+or `/var/tmp/nemochonk`) — on Strix Halo the GPU's memory and CPU RAM are the
+same DRAM, so a tmpfs copy of the weights would double-count memory and get
+the engine OOM-killed at startup. Logs and caches stay in `runtime/`.
+
 First start takes up to ~30 min (63 GB load + torch.compile); warm restarts
 are minutes. While running, `scripts/start.sh` doubles as a status view.
 
@@ -49,6 +55,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `CTX` | `131072` | context length (`--max-model-len`) |
 | `MAXSEQS` | `16` | concurrent sequences — the parallelism knob |
 | `GMU` | `0.85` | fraction of GPU memory vLLM may use |
+| `MODEL_DIR` | (auto) | where the checkpoint lives — must be disk-backed; auto-moved off tmpfs repos |
 | `MTP` | `1` | MTP speculative decoding (`0` to disable) |
 | `COMPILATION` | `1` | torch.compile + decode graphs (`0` = eager) |
 | `BASE_IMAGE` | `…rocm:nightly` | pin with `…@sha256:<digest>` |
@@ -74,6 +81,13 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   validation run and record it in `results/`. Decode is memory-bound
   (~256 GB/s LPDDR5X): expect ~20-30 tok/s single-stream; batching is where
   vLLM pays off.
+- **Weights never live on tmpfs** (`MODEL_DIR`): GTT *is* system DRAM here, so a
+  tmpfs checkpoint (~59 GiB) plus the ~60 GiB the GPU pins for the model
+  exceeds physical RAM — the host OOM-killer SIGKILLs the engine mid-startup
+  (`Failed core proc(s): {'EngineCore': -9}`) even though the allocator
+  reports plenty of "free" GTT. Repos cloned onto tmpfs get their checkpoint
+  stored and mounted from a disk-backed path instead; RAM-backed `MODEL_DIR`
+  overrides are refused by `prepare.sh`/`start.sh`.
 - AITER stays off (`VLLM_ROCM_USE_AITER=0`): no `fp8_mqa_logits` variant for
   Nano's 4 indexer heads. Vision input is experimental on this path.
 - The container is `docker run -d --rm`; start/stop leave nothing behind.

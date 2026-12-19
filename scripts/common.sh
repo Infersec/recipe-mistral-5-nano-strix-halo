@@ -4,10 +4,11 @@
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Everything the recipe downloads or builds lives under NEMO_HOME (default: a
-# gitignored `runtime/` directory inside this repo).
+# Almost everything the recipe builds lives under NEMO_HOME (default: a
+# gitignored `runtime/` directory inside this repo) — logs, HF cache, compile
+# caches. The one exception is the checkpoint (MODEL_DIR), which must be
+# disk-backed and may be relocated outside NEMO_HOME — see the Model section.
 NEMO_HOME=${NEMO_HOME:-$REPO_ROOT/runtime}
-MODEL_DIR=${MODEL_DIR:-$NEMO_HOME/models/NemoChonk-Nano-95B-A7B-Preview}
 LOG_DIR=${LOG_DIR:-$NEMO_HOME/logs}
 HF_CACHE=${HF_CACHE:-$NEMO_HOME/hf-cache}
 
@@ -22,9 +23,56 @@ BASE_IMAGE=${BASE_IMAGE:-vllm/vllm-openai-rocm:nightly}
 # Model
 # ---------------------------------------------------------------------------
 MODEL_REPO=${MODEL_REPO:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
+MODEL_STEM=NemoChonk-Nano-95B-A7B-Preview
 SERVED_NAME=${SERVED_NAME:-nemochonk-nano}
 # The host MODEL_DIR is mounted at this path inside the container.
 MODEL_MOUNT=${MODEL_MOUNT:-/models}
+
+# --- where the ~59 GiB checkpoint lives ---------------------------------------
+# It MUST be on a disk-backed filesystem. Strix Halo has no dedicated VRAM:
+# the GPU's memory (GTT) is the same physical DRAM the CPU uses, so a
+# checkpoint on tmpfs (e.g. a repo cloned into /tmp) double-counts ~59 GiB.
+# Together with the ~60 GiB the GPU pins for the model that exceeds the
+# ~126 GiB of usable RAM, and the host OOM-killer SIGKILLs the engine during
+# startup (observed: "Failed core proc(s): {'EngineCore': -9}" right after
+# torch.compile, with the allocator still reporting ~47 GiB "free" GTT).
+#
+# Default: runtime/models inside the repo — unless that location is
+# RAM-backed, in which case the first disk-backed candidate below wins
+# (logs and caches stay in NEMO_HOME; only the weights move). Set MODEL_DIR
+# to override; prepare.sh/start.sh refuse RAM-backed overrides either way.
+
+fs_type_of() {   # fs type of $1 (nearest existing ancestor if not created yet)
+    local p=${1:-/}
+    while [ -n "$p" ] && [ ! -e "$p" ]; do p=${p%/*}; done
+    stat -f -c %T "${p:-/}" 2>/dev/null || echo unknown
+}
+is_ram_backed() { case "$(fs_type_of "$1")" in tmpfs|ramfs) return 0 ;; *) return 1 ;; esac; }
+
+WEIGHTS_DISK_ROOT=""
+if [ -z "${MODEL_DIR:-}" ] && is_ram_backed "$NEMO_HOME"; then
+    for cand in "${HOME:-/root}/.local/share/nemochonk" "/var/tmp/nemochonk"; do
+        if mkdir -p "$cand" 2>/dev/null && ! is_ram_backed "$cand"; then
+            free_kb=$(df -P -k "$cand" 2>/dev/null | tail -1 | awk '{print $4}' || true)
+            if [ "${free_kb:-0}" -ge $((70 * 1024 * 1024)) ]; then
+                WEIGHTS_DISK_ROOT=$cand
+                break
+            fi
+        fi
+    done
+fi
+
+if [ -n "${MODEL_DIR:-}" ]; then
+    MODEL_DIR_SOURCE="env"        # explicit override — used as given (guards still apply)
+elif [ -n "$WEIGHTS_DISK_ROOT" ]; then
+    MODEL_DIR_SOURCE="relocated"  # repo is RAM-backed → weights go to disk
+    LEGACY_MODEL_DIR=${LEGACY_MODEL_DIR:-$NEMO_HOME/models/$MODEL_STEM}
+    MODEL_DIR=$WEIGHTS_DISK_ROOT/models/$MODEL_STEM
+else
+    # shellcheck disable=SC2034  # consumed by prepare.sh/start.sh, which source this
+    MODEL_DIR_SOURCE="repo"       # default: inside NEMO_HOME
+    MODEL_DIR=$NEMO_HOME/models/$MODEL_STEM
+fi
 
 # ---------------------------------------------------------------------------
 # Serving (all forwarded to `vllm serve`)
