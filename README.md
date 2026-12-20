@@ -101,7 +101,11 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   eager in this mode. `GRAPHS=0` drops graphs but keeps torch.compile;
   `COMPILATION=0` goes fully eager.
 - AITER stays off (`VLLM_ROCM_USE_AITER=0`): no `fp8_mqa_logits` variant for
-  Nano's 4 indexer heads. Vision input is experimental on this path.
+  Nano's 4 indexer heads. Vision input works on this path (validated
+  2026-12-20: correct reading of a four-quadrant color image via the standard
+  `image_url` chat format; the vision encoder runs FlashAttention) — but it is
+  less battle-tested than the text path, which is what the upstream ROCm port
+  validated (GSM8K, needle, MTP).
 - The container is `docker run -d --rm`; start/stop leave nothing behind.
   Server log: `runtime/logs/serve_latest.log`.
 - Weights: Mistral 5 Ecosystem Open-Weight License (`MODEL_LICENSE.md`);
