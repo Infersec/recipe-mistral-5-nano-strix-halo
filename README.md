@@ -57,7 +57,8 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `GMU` | `0.85` | fraction of GPU memory vLLM may use |
 | `MODEL_DIR` | (auto) | where the checkpoint lives — must be disk-backed; auto-moved off tmpfs repos |
 | `MTP` | `1` | MTP speculative decoding (`0` to disable) |
-| `COMPILATION` | `1` | torch.compile + decode graphs (`0` = eager) |
+| `COMPILATION` | `1` | torch.compile (`0` = eager) |
+| `GRAPHS` | `1` | PIECEWISE decode CUDA graphs (`0` = compile only, no graphs) |
 | `BASE_IMAGE` | `…rocm:nightly` | pin with `…@sha256:<digest>` |
 
 ## Test and measure
@@ -88,6 +89,14 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   reports plenty of "free" GTT. Repos cloned onto tmpfs get their checkpoint
   stored and mounted from a disk-backed path instead; RAM-backed `MODEL_DIR`
   overrides are refused by `prepare.sh`/`start.sh`.
+- **Decode graphs are PIECEWISE, not FULL**: with AITER off, the DSA indexer's
+  MQA logits run a PyTorch fallback that syncs to host per sequence — illegal
+  inside a FULL graph capture (`hipErrorStreamCaptureUnsupported`, engine dies
+  at "Capturing CUDA graphs"). PIECEWISE keeps the indexer/attention
+  splitting-ops eager between captured pieces (the MI300X PR ran FULL graphs
+  because gfx942 selects a graph-safe kernel there). The MTP drafter serves
+  eager in this mode. `GRAPHS=0` drops graphs but keeps torch.compile;
+  `COMPILATION=0` goes fully eager.
 - AITER stays off (`VLLM_ROCM_USE_AITER=0`): no `fp8_mqa_logits` variant for
   Nano's 4 indexer heads. Vision input is experimental on this path.
 - The container is `docker run -d --rm`; start/stop leave nothing behind.

@@ -98,9 +98,17 @@ MAXSEQS=${MAXSEQS:-16}
 MTP=${MTP:-1}
 MTP_TOKENS=${MTP_TOKENS:-3}
 
-# torch.compile (mode 3) + FULL_DECODE_ONLY decode graphs: the 6.2x decode
-# speedup of the ROCm port. COMPILATION=0 falls back to eager.
+# torch.compile (mode 3) + PIECEWISE decode graphs. PIECEWISE is required on
+# gfx1151: with AITER off (4-head DSA indexer; see Dockerfile) the indexer's
+# MQA logits run the PyTorch fallback, which syncs to host per sequence —
+# illegal inside a FULL graph capture (hipErrorStreamCaptureUnsupported,
+# serve_20261220_145407.log) and startup aborts at graph capture. PIECEWISE
+# captures the compiled pieces and runs the indexer/attention splitting-ops
+# eagerly between them; the MTP drafter falls back to eager. GRAPHS=0
+# disables graphs entirely (torch.compile stays on).
+# COMPILATION=0 falls back to fully eager.
 COMPILATION=${COMPILATION:-1}
+GRAPHS=${GRAPHS:-1}
 
 # Seconds to wait for /health. First start = 63 GB load + Inductor compile of
 # the 72-layer backbone; expect 15-40 minutes on the first run, ~5 after the

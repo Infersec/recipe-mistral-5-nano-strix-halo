@@ -7,7 +7,7 @@
 # exiting — nothing dangles, ever.
 #
 # Env overrides (see scripts/common.sh): PORT CTX GMU MAXSEQS MTP MTP_TOKENS
-#   COMPILATION WAIT API_KEY SERVED_NAME CONTAINER_NAME IMAGE_NAME MODEL_DIR
+#   COMPILATION GRAPHS WAIT API_KEY SERVED_NAME CONTAINER_NAME IMAGE_NAME MODEL_DIR
 #
 # Extra `vllm serve` flags can be passed after `--`:
 #   ./scripts/start.sh -- --enforce-eager
@@ -109,12 +109,19 @@ if [ "$MTP" = "1" ]; then
     ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP_TOKENS}")
 fi
 if [ "$COMPILATION" = "1" ]; then
-    # Validated ROCm config from vllm#75856: full torch.compile (mode 3) over
-    # the backbone + decode-only graphs. Capture sizes cover decode batches.
+    # torch.compile (mode 3) over the backbone as on the validated ROCm path
+    # (vllm#75856), but PIECEWISE decode graphs instead of the PR's
+    # FULL_DECODE_ONLY. gfx1151 has no graph-safe MQA-logits kernel for the
+    # DSA indexer (AITER stays off — 4 heads; see Dockerfile), so the
+    # PyTorch fallback's per-sequence host sync would abort a FULL capture
+    # with hipErrorStreamCaptureUnsupported. PIECEWISE keeps the indexer /
+    # attention ops (they are splitting_ops) eager between captured pieces;
+    # the MTP drafter falls back to eager. Capture sizes cover decode batches.
     sizes="1"
     s=2
     while [ "$s" -le "$MAXSEQS" ]; do sizes="$sizes,$s"; s=$((s * 2)); done
-    ARGS+=(--compilation-config "{\"mode\":3,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[$sizes]}")
+    graph_mode="PIECEWISE"; [ "$GRAPHS" = "1" ] || graph_mode="NONE"
+    ARGS+=(--compilation-config "{\"mode\":3,\"cudagraph_mode\":\"$graph_mode\",\"cudagraph_capture_sizes\":[$sizes]}")
 fi
 [ -n "$API_KEY" ] && ARGS+=(--api-key "$API_KEY")
 
@@ -127,7 +134,7 @@ fi
 log "image:     $IMAGE_NAME"
 log "model:     $MODEL_DIR (mounted read-only at $MODEL_MOUNT)"
 log "context:   $CTX tokens, max $MAXSEQS concurrent sequences"
-log "mtp:       $([ "$MTP" = "1" ] && echo "draft-mtp depth $MTP_TOKENS" || echo off)   compile: $([ "$COMPILATION" = "1" ] && echo "mode 3 + decode graphs" || echo eager)"
+log "mtp:       $([ "$MTP" = "1" ] && echo "draft-mtp depth $MTP_TOKENS" || echo off)   compile: $([ "$COMPILATION" = "1" ] && echo "mode 3 + $([ "$GRAPHS" = "1" ] && echo piecewise || echo no) graphs" || echo eager)"
 log "endpoint:  http://localhost:$PORT  (model id: $SERVED_NAME)"
 
 # GPU access groups: docker resolves --group-add names against the CONTAINER's
