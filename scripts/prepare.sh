@@ -201,16 +201,35 @@ FILES=(
     tekken.json
 )
 
+verified_stamp() {   # manifest hash + size/mtime of every expected file in $1
+    local d=$1 manifest_sha
+    local -a files=(params.json tekken.json)
+    manifest_sha=$(sha256sum "$REPO_ROOT/scripts/weights.sha256" | cut -d" " -f1)
+    while read -r sha name; do
+        case "$sha" in ""|"#"*) continue ;; esac
+        files+=("$name")
+    done < "$REPO_ROOT/scripts/weights.sha256"
+    echo "$manifest_sha"
+    (cd "$d" && stat -c "%s %Y %n" "${files[@]}" 2>/dev/null)
+}
 verify_weights_at() {   # → 0 if all files present + hashes ok in dir $1
     local d=$1
     [ -f "$d/params.json" ] || return 1
     [ -f "$d/tekken.json" ] || return 1
+    # Fast path: the .verified stamp (written after the last successful full
+    # verification) proves nothing changed since — skip re-hashing 59 GiB.
+    if [ -f "$d/.verified" ] && [ "$(verified_stamp "$d")" = "$(cat "$d/.verified" 2>/dev/null)" ]; then
+        return 0
+    fi
     local failed=0 sha name
     while read -r sha name; do
-        [ -n "${sha:-}" ] || continue
+        case "$sha" in ""|"#"*) continue ;; esac   # blank / comment lines
         [ -f "$d/$name" ] || { failed=1; continue; }
         echo "$sha  $d/$name" | sha256sum -c --status >/dev/null 2>&1 || failed=1
     done < "$REPO_ROOT/scripts/weights.sha256"
+    if [ "$failed" = "0" ]; then
+        verified_stamp "$d" > "$d/.verified" 2>/dev/null || true
+    fi
     return "$failed"
 }
 verify_weights() { verify_weights_at "$MODEL_DIR"; }
@@ -282,7 +301,7 @@ else
     log "  verifying sha256 against scripts/weights.sha256 ..."
     verify_failed=0
     while read -r sha name; do
-        [ -n "${sha:-}" ] || continue
+        case "$sha" in ""|"#"*) continue ;; esac   # blank / comment lines
         if [ -f "$MODEL_DIR/$name" ]; then
             if echo "$sha  $MODEL_DIR/$name" | sha256sum -c --status >/dev/null 2>&1; then
                 log "    ok       $name"
@@ -297,6 +316,7 @@ else
     done
     [ "$verify_failed" = "0" ] || die "verification failed"
     ok "checkpoint downloaded and verified"
+    verified_stamp "$MODEL_DIR" > "$MODEL_DIR/.verified" 2>/dev/null || true
 fi
 
 # huggingface_hub download scratch (xet chunks / resume metadata) inside the
