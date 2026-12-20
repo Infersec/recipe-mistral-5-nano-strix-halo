@@ -76,12 +76,15 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   routes the model's GDP attention, DSA sparse-MQA/indexer and MoE experts
   to their arch-agnostic Triton kernels — the same path validated on
   MI300X/gfx942, MI355X/gfx950 and R9700/gfx1201. See `patches/README.md`.
-- **Status on gfx1151**: every ingredient is validated on sibling arches and
-  the official image builds for gfx1151, but nobody has published gfx1151
-  numbers for this model yet — treat your first `scripts/start.sh` as the
-  validation run and record it in `results/`. Decode is memory-bound
-  (~256 GB/s LPDDR5X): expect ~20-30 tok/s single-stream; batching is where
-  vLLM pays off.
+- **Status on gfx1151** (validated 2026-12-20 on one Radeon 8060S / 128 GB,
+  GTT 112 GiB, weights on NVMe): `scripts/start.sh` reaches healthy in ~110 s
+  (45 s model load + compile/capture), serves the full 131072-token context
+  with 28x KV concurrency headroom, MTP speculative decoding on, correct
+  generations (GSM8K-style prompts, tool-ready chat). Decode: **~8.5 tok/s
+  single-stream, ~15 tok/s at 4 clients, ~30 tok/s at 16** — the AITER-less
+  indexer fallback pays a host sync per sparse layer per step, so
+  single-stream sits below the ~256 GB/s bandwidth-bound estimate; batching
+  amortizes it. Record your own runs in `results/`.
 - **Weights never live on tmpfs** (`MODEL_DIR`): GTT *is* system DRAM here, so a
   tmpfs checkpoint (~59 GiB) plus the ~60 GiB the GPU pins for the model
   exceeds physical RAM — the host OOM-killer SIGKILLs the engine mid-startup
