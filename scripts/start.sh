@@ -122,6 +122,11 @@ if [ "$COMPILATION" = "1" ]; then
     while [ "$s" -le "$MAXSEQS" ]; do sizes="$sizes,$s"; s=$((s * 2)); done
     graph_mode="PIECEWISE"; [ "$GRAPHS" = "1" ] || graph_mode="NONE"
     ARGS+=(--compilation-config "{\"mode\":3,\"cudagraph_mode\":\"$graph_mode\",\"cudagraph_capture_sizes\":[$sizes]}")
+else
+    # COMPILATION=0 must actually go eager: merely omitting the compilation
+    # config lets vLLM default to FULL graph capture, which dies at startup
+    # on this APU (hipErrorStreamCaptureUnsupported in the indexer fallback).
+    ARGS+=(--enforce-eager)
 fi
 [ -n "$API_KEY" ] && ARGS+=(--api-key "$API_KEY")
 

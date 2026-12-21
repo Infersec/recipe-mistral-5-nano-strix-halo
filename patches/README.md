@@ -31,3 +31,22 @@ arch), and the GDP linear attention runs its FLA Triton kernels.
 The reference diff from the PR (recipe-yaml hunks omitted — they are not part
 of the installed package), kept for provenance and for regenerating
 `apply.py` when the nightly image drifts.
+
+## numtest.py — indexer K-cache layout regression test
+
+Operator-level numerical check for the class of bug fixed by apply.py hunk 6:
+it writes distinct synthetic K rows through the real
+`indexer_k_quant_and_cache_triton` writer (both `NORMAL` and `SHUFFLE`
+layouts), reads logits through the real `fp8_paged_mqa_logits_torch` fallback
+(both `shuffled` settings), and compares against an independent dequantized
+ground truth, at block sizes 64/128 and next_n 1/4. Expect `max|diff| = 0`
+and `top64 overlap = 1.00` for the layout-matched pairs.
+
+Run it on a GPU host with the built image:
+
+```bash
+G1=$(stat -c %g /dev/kfd); G2=$(stat -c %g /dev/dri/renderD128)
+docker run --rm --device /dev/kfd --device /dev/dri --group-add $G1 --group-add $G2 \
+  --ipc host --security-opt seccomp=unconfined -v "$PWD/patches:/p:ro" \
+  --entrypoint python nemochonk-vllm:local /p/numtest.py
+```

@@ -76,15 +76,23 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   routes the model's GDP attention, DSA sparse-MQA/indexer and MoE experts
   to their arch-agnostic Triton kernels — the same path validated on
   MI300X/gfx942, MI355X/gfx950 and R9700/gfx1201. See `patches/README.md`.
-- **Status on gfx1151** (validated 2026-12-20 on one Radeon 8060S / 128 GB,
-  GTT 112 GiB, weights on NVMe): `scripts/start.sh` reaches healthy in ~110 s
-  (45 s model load + compile/capture), serves the full 131072-token context
-  with 28x KV concurrency headroom, MTP speculative decoding on, correct
-  generations (GSM8K-style prompts, tool-ready chat). Decode: **~8.5 tok/s
-  single-stream, ~15 tok/s at 4 clients, ~30 tok/s at 16** — the AITER-less
-  indexer fallback pays a host sync per sparse layer per step, so
-  single-stream sits below the ~256 GB/s bandwidth-bound estimate; batching
-  amortizes it. Record your own runs in `results/`.
+- **Status on gfx1151** (validated 2026-12-21 on one Radeon 8060S / 128 GB,
+  GTT 112 GiB, weights on NVMe): `scripts/start.sh` reaches healthy in ~110 s,
+  serves the full 131072-token context with 28x KV concurrency headroom, MTP
+  speculative decoding on. **Long-context retrieval is exact** (needle test
+  at 4.7K/32K/64K tokens, temperature 0 — matches a DGX Spark reference
+  instance of the same model token-for-token), and agent-style tool calling
+  at the card's recommended sampling (temp 1.0/min_p 0.005) is 3/3 exact.
+  Decode: **~8.5 tok/s single-stream, ~16 tok/s at 4 clients, ~30 tok/s at
+  16** — the AITER-less indexer fallback pays a host sync per sparse layer
+  per step, so single-stream sits below the ~256 GB/s bandwidth-bound
+  estimate; batching amortizes it. Record your own runs in `results/`.
+- **2026-12-21 quality fix**: until `9cc7f40`, the DSA indexer's K-cache was
+  written block-flat (`NORMAL`) but unshuffled again by the AITER-off ROCm
+  fallback, silently corrupting all indexer logits and top-k — long-context
+  retrieval failed beyond ~5K tokens and reasoning degenerated. Fixed in
+  `patches/apply.py` (hunk 6); `patches/numtest.py` is the numerical
+  writer/reader regression test that caught it.
 - **Weights never live on tmpfs** (`MODEL_DIR`): GTT *is* system DRAM here, so a
   tmpfs checkpoint (~59 GiB) plus the ~60 GiB the GPU pins for the model
   exceeds physical RAM — the host OOM-killer SIGKILLs the engine mid-startup
