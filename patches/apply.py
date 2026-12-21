@@ -16,6 +16,13 @@ vLLM package:
   5. mistral5/nvidia/mtp: skip torch.compile on the 1-layer MTP head on ROCm
      (Inductor/RCCL hang during profile_run); the backbone keeps full compile
      and FULL_DECODE_ONLY decode graphs.
+  6. rocm_aiter_mla_sparse: make the PyTorch paged-MQA-logits fallback honor
+     an explicit cache_layout="NORMAL". Recipe fix beyond the PR: the fused
+     FP8 indexer writer stores block-flat (NORMAL) K bytes on ROCm, and on
+     non-gfx942/950 archs the fallback unshuffled them anyway, corrupting
+     every indexer logit and top-k selection (numerically proven on gfx1151:
+     top-k overlap 8-9% vs ground truth; retrieval failures beyond ~5K
+     tokens, degenerate reasoning).
 
 All gates are arch-agnostic (`is_rocm()` / `is_cuda_alike()`): the kernels
 they select are the self-contained Triton fallbacks that the gfx942 and RDNA4
@@ -255,6 +262,43 @@ _active_sp_depth: int = 0''',
         "mistral5/nvidia/mtp.py",
     )
 
+    # 6. v1/attention/ops/rocm_aiter_mla_sparse.py — the AITER-off paged-MQA
+    #    logits fallback must not unshuffle a cache the fused FP8 writer
+    #    stored block-flat (NORMAL). gfx942/gfx950 route NORMAL caches to
+    #    their Triton reader above this call; other ROCm archs land here.
+    edit(
+        vllm_dir / "v1" / "attention" / "ops" / "rocm_aiter_mla_sparse.py",
+        [(
+            '''        return fp8_paged_mqa_logits_torch(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            shuffled=indexer_k_cache_is_shuffled(block_size),
+        )''',
+            '''        # Honor an explicit block-flat (NORMAL) layout: the fused FP8
+        # indexer writer stores NORMAL when cache_layout="NORMAL"
+        # (gfx942/gfx950 route such caches to the Triton reader above;
+        # other ROCm arches land here). Unshuffling block-flat bytes would
+        # corrupt every K row, the MQA logits, and the top-k selection.
+        return fp8_paged_mqa_logits_torch(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            shuffled=(
+                cache_layout != "NORMAL"
+                and indexer_k_cache_is_shuffled(block_size)
+            ),
+        )''',
+        )],
+        "rocm_aiter_mla_sparse.py",
+    )
+
     # Post-checks: verify by text (several vLLM modules query the GPU at
     # import time — not available during docker build) and import only the
     # modules that are import-safe without a device.
@@ -269,6 +313,13 @@ _active_sp_depth: int = 0''',
     mtp_text = mtp.read_text()
     if "enable_if=lambda vllm_config: not current_platform.is_rocm()" not in mtp_text:
         raise HunkError("post-check failed: mtp.py compile-skip missing")
+    mla_text = (
+        vllm_dir / "v1" / "attention" / "ops" / "rocm_aiter_mla_sparse.py"
+    ).read_text()
+    if 'cache_layout != "NORMAL"' not in mla_text:
+        raise HunkError(
+            "post-check failed: paged-MQA fallback does not honor cache_layout"
+        )
     importlib.invalidate_caches()
     importlib.import_module("vllm.model_executor.layers.sparse_attn_indexer")
     print("Mistral 5 ROCm enablement applied and verified.")
