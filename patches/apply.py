@@ -23,6 +23,12 @@ vLLM package:
      every indexer logit and top-k selection (numerically proven on gfx1151:
      top-k overlap 8-9% vs ground truth; retrieval failures beyond ~5K
      tokens, degenerate reasoning).
+  7. rocm_aiter_mla_sparse: route an explicit cache_layout="NORMAL" cache to
+     the in-tree Triton paged-MQA-logits kernel on every ROCm arch, not just
+     gfx942/950. Other archs fell to the PyTorch fallback, which host-syncs
+     per call (capping decode throughput and forbidding FULL graph capture);
+     the Triton reader is arch-agnostic, reads block-flat (NORMAL) bytes
+     natively, and never syncs. C4A-by-ratio caches stay gfx942/950-gated.
 
 All gates are arch-agnostic (`is_rocm()` / `is_cuda_alike()`): the kernels
 they select are the self-contained Triton fallbacks that the gfx942 and RDNA4
@@ -299,6 +305,61 @@ _active_sp_depth: int = 0''',
         "rocm_aiter_mla_sparse.py",
     )
 
+    # 7. v1/attention/ops/rocm_aiter_mla_sparse.py — route an explicit
+    #    cache_layout="NORMAL" cache to the in-tree Triton paged-MQA-logits
+    #    kernel on every ROCm arch, not just gfx942/gfx950. Other archs fell
+    #    through to the AITER module or the PyTorch fallback, which
+    #    host-syncs per call — a decode-throughput cap and an illegal
+    #    op inside FULL graph capture. The Triton kernel is arch-agnostic,
+    #    reads block-flat bytes natively, and never syncs. C4A-by-ratio
+    #    routing stays gfx942/950-gated.
+    edit(
+        vllm_dir / "v1" / "attention" / "ops" / "rocm_aiter_mla_sparse.py",
+        [(
+            '''    # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
+    # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
+    if (
+        (_ON_GFX950 or _ON_GFX942)
+        and block_size > 1
+        and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
+    ):
+        if block_size % 64 == 0:
+            return rocm_fp8_paged_mqa_logits_triton(
+                q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+            )
+        # Non 64-aligned page size (not used in prod): eager torch ref.
+        return fp8_paged_mqa_logits_torch(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+        )''',
+            '''    # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
+    # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
+    # The Triton reader is arch-agnostic, flat-read, and host-sync-free, so
+    # an explicit NORMAL layout routes here on any ROCm arch; C4A-by-ratio
+    # stays gfx942/950-gated (recipe hunk 7: keeps gfx1151 off the
+    # host-syncing PyTorch fallback that caps decode and forbids FULL
+    # graph capture).
+    if (
+        block_size > 1
+        and (
+            cache_layout == "NORMAL"
+            or (
+                (_ON_GFX950 or _ON_GFX942)
+                and _indexer_k_is_c4a_block_flat(compress_ratio)
+            )
+        )
+    ):
+        if block_size % 64 == 0:
+            return rocm_fp8_paged_mqa_logits_triton(
+                q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+            )
+        # Non 64-aligned page size (not used in prod): eager torch ref.
+        return fp8_paged_mqa_logits_torch(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+        )''',
+        )],
+        "rocm_aiter_mla_sparse.py",
+    )
+
     # Post-checks: verify by text (several vLLM modules query the GPU at
     # import time — not available during docker build) and import only the
     # modules that are import-safe without a device.
@@ -319,6 +380,10 @@ _active_sp_depth: int = 0''',
     if 'cache_layout != "NORMAL"' not in mla_text:
         raise HunkError(
             "post-check failed: paged-MQA fallback does not honor cache_layout"
+        )
+    if "C4A-by-ratio" not in mla_text:
+        raise HunkError(
+            "post-check failed: NORMAL caches do not route to the Triton reader"
         )
     importlib.invalidate_caches()
     importlib.import_module("vllm.model_executor.layers.sparse_attn_indexer")

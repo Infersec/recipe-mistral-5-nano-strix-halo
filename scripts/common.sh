@@ -79,10 +79,14 @@ fi
 # ---------------------------------------------------------------------------
 PORT=${PORT:-8000}
 
-# Context. 131072 matches the validated ROCm config; the KV pool is sized
-# from whatever GTT is left after the weights, so 262144+ also works once
-# GTT is raised (see scripts/prepare.sh --apply-gtt).
-CTX=${CTX:-131072}
+# Context. The model's native window is 1M tokens; the KV pool (~3.6M
+# tokens with the default GTT/GMU, see the startup log's "GPU KV cache
+# size") holds a full 1M-token sequence with ~3x headroom, so serve the
+# full window — this matches the context length the Infersec endpoint
+# advertises for the model. Lower CTX to trade depth for concurrency:
+# at 131072 the same pool gives ~28x. See prepare.sh --apply-gtt for GTT
+# tuning.
+CTX=${CTX:-1048576}
 
 # Fraction of visible GPU memory (GTT) vLLM may use. Weights are ~59 GiB, so
 # the default ~64 GiB GTT of an un-tuned host does not fit — the GTT raise
@@ -98,15 +102,17 @@ MAXSEQS=${MAXSEQS:-16}
 MTP=${MTP:-1}
 MTP_TOKENS=${MTP_TOKENS:-3}
 
-# torch.compile (mode 3) + PIECEWISE decode graphs. PIECEWISE is required on
-# gfx1151: with AITER off (4-head DSA indexer; see Dockerfile) the indexer's
-# MQA logits run the PyTorch fallback, which syncs to host per sequence —
-# illegal inside a FULL graph capture (hipErrorStreamCaptureUnsupported,
-# serve_20261220_145407.log) and startup aborts at graph capture. PIECEWISE
-# captures the compiled pieces and runs the indexer/attention splitting-ops
-# eagerly between them; the MTP drafter falls back to eager. GRAPHS=0
-# disables graphs entirely (torch.compile stays on).
-# COMPILATION=0 falls back to fully eager.
+# torch.compile (mode 3) + PIECEWISE decode graphs. PIECEWISE was required
+# on gfx1151 because the indexer's MQA logits ran the PyTorch fallback,
+# which syncs to host per sequence — illegal inside a FULL graph capture
+# (hipErrorStreamCaptureUnsupported, serve_20261220_145407.log). Hunk 7
+# (2027-01-01) routes those logits to the sync-free Triton reader, which
+# makes FULL capture theoretically legal again, but PIECEWISE stays the
+# default: it is the validated configuration. PIECEWISE captures the
+# compiled pieces and runs the indexer/attention splitting-ops eagerly
+# between them; the MTP drafter falls back to eager. GRAPHS=0 disables
+# graphs entirely (torch.compile stays on). COMPILATION=0 falls back to
+# fully eager.
 COMPILATION=${COMPILATION:-1}
 GRAPHS=${GRAPHS:-1}
 

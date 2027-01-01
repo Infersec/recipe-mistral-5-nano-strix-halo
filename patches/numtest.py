@@ -74,6 +74,20 @@ def run(block_size, next_n):
             j += len(topk_idx(out[r], ctx[r // next_n]) & topk_idx(T[r], ctx[r // next_n])) / TOPK
         res[name] = (maxd, j / rows)
         print(f"  bs={block_size:3d} next_n={next_n} {name:42s} max|diff|={maxd:10.3f}  top{TOPK} overlap={j/rows:.2f}")
+
+    # Hunk 7 routing target: the in-tree Triton paged-MQA reader — flat read,
+    # host-sync-free, the same kernel gfx942/950 use for NORMAL caches.
+    # Called with the dispatcher's exact shapes (4-D q, [B] block tables,
+    # per-row context lens); must match the ground truth on a NORMAL cache.
+    if hasattr(M, "rocm_fp8_paged_mqa_logits_triton"):
+        out = M.rocm_fp8_paged_mqa_logits_triton(q, kv_n, w, cl2, bt, MAXLEN).cpu()
+        d = (out - T).abs()
+        maxd = d[valid].max().item()
+        j = 0.0
+        for r in range(rows):
+            j += len(topk_idx(out[r], ctx[r // next_n]) & topk_idx(T[r], ctx[r // next_n])) / TOPK
+        res["triton(NORMAL cache)"] = (maxd, j / rows)
+        print(f"  bs={block_size:3d} next_n={next_n} {'triton  (NORMAL cache, flat kernel)':42s} max|diff|={maxd:10.3f}  top{TOPK} overlap={j/rows:.2f}")
     base = (T.abs().mean().item())
     print(f"  (truth mean magnitude {base:.2f})")
     return res

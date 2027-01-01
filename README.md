@@ -52,7 +52,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | Env | Default | |
 | --- | --- | --- |
 | `PORT` | `8000` | OpenAI endpoint |
-| `CTX` | `131072` | context length (`--max-model-len`) |
+| `CTX` | `1048576` | context length (`--max-model-len`); the KV pool (~3.6M tokens) fits a full 1M sequence ~3x over — lower to trade depth for concurrency |
 | `MAXSEQS` | `16` | concurrent sequences — the parallelism knob |
 | `GMU` | `0.85` | fraction of GPU memory vLLM may use |
 | `MODEL_DIR` | (auto) | where the checkpoint lives — must be disk-backed; auto-moved off tmpfs repos |
@@ -78,15 +78,25 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   MI300X/gfx942, MI355X/gfx950 and R9700/gfx1201. See `patches/README.md`.
 - **Status on gfx1151** (validated 2026-12-21 on one Radeon 8060S / 128 GB,
   GTT 112 GiB, weights on NVMe): `scripts/start.sh` reaches healthy in ~110 s,
-  serves the full 131072-token context with 28x KV concurrency headroom, MTP
-  speculative decoding on. **Long-context retrieval is exact** (needle test
-  at 4.7K/32K/64K tokens, temperature 0 — matches a DGX Spark reference
-  instance of the same model token-for-token), and agent-style tool calling
-  at the card's recommended sampling (temp 1.0/min_p 0.005) is 3/3 exact.
-  Decode: **~8.5 tok/s single-stream, ~16 tok/s at 4 clients, ~30 tok/s at
-  16** — the AITER-less indexer fallback pays a host sync per sparse layer
-  per step, so single-stream sits below the ~256 GB/s bandwidth-bound
-  estimate; batching amortizes it. Record your own runs in `results/`.
+  serves the model's full 1048576-token context (KV pool ≈ 3.6M tokens:
+  ~3x headroom at 1M depth, ~28x at 128K — lower `CTX` to trade depth for
+  concurrency), MTP speculative decoding on. **Long-context retrieval is
+  exact** (needle test at 4.7K/32K/64K tokens, temperature 0 — matches a
+  DGX Spark reference instance of the same model token-for-token), and
+  agent-style tool calling at the card's recommended sampling
+  (temp 1.0/min_p 0.005) is 3/3 exact. Decode: **~8.5 tok/s single-stream,
+  ~16 tok/s at 4 clients, ~30 tok/s at 16** (measured 2026-12-21, before
+  hunk 7 — those numbers carry the PyTorch indexer fallback's per-call
+  host sync). Record your own runs in `results/`.
+- **2027-01-01: decode routing + full 1M context**: hunk 7 routes the
+  decode indexer logits to the in-tree Triton paged-MQA kernel
+  (`rocm_fp8_paged_mqa_logits_triton`) for NORMAL caches on every ROCm
+  arch — the same reader gfx942/950 already use, flat-read and
+  host-sync-free — and `CTX` defaults to the model's native 1048576
+  window (matches what the serving endpoint advertises). Both are pending
+  on-device re-measurement (`eval/suite.sh`, `patches/numtest.py`); the
+  sync-free reader also makes FULL decode graph capture theoretically
+  legal again, but PIECEWISE stays the validated default.
 - **2026-12-21 quality fix**: until `9cc7f40`, the DSA indexer's K-cache was
   written block-flat (`NORMAL`) but unshuffled again by the AITER-off ROCm
   fallback, silently corrupting all indexer logits and top-k — long-context
