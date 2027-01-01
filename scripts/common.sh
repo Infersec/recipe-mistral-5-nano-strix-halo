@@ -4,13 +4,14 @@
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Almost everything the recipe builds lives under NEMO_HOME (default: a
-# gitignored `runtime/` directory inside this repo) — logs, HF cache, compile
-# caches. The one exception is the checkpoint (MODEL_DIR), which must be
-# disk-backed and may be relocated outside NEMO_HOME — see the Model section.
-NEMO_HOME=${NEMO_HOME:-$REPO_ROOT/runtime}
-LOG_DIR=${LOG_DIR:-$NEMO_HOME/logs}
-HF_CACHE=${HF_CACHE:-$NEMO_HOME/hf-cache}
+# Almost everything the recipe builds lives under NEMO_HOME — logs, HF cache
+# and the Inductor compile cache; the default is a gitignored `runtime/`
+# directory inside this repo. NEMO_HOME itself is resolved after
+# is_ram_backed() is defined below: when the repo is RAM-backed (e.g. the
+# Infersec conduit clones into /tmp, which systemd-tmpfiles wipes after ~10
+# days) it relocates to a persistent root, so the compile cache survives the
+# wipe — losing it turns a ~2 min warm start into a 15-40 min cold compile,
+# and takes the logs and stamps with it. Set NEMO_HOME to override.
 
 # ---------------------------------------------------------------------------
 # Container
@@ -37,10 +38,11 @@ MODEL_MOUNT=${MODEL_MOUNT:-/models}
 # startup (observed: "Failed core proc(s): {'EngineCore': -9}" right after
 # torch.compile, with the allocator still reporting ~47 GiB "free" GTT).
 #
-# Default: runtime/models inside the repo — unless that location is
-# RAM-backed, in which case the first disk-backed candidate below wins
-# (logs and caches stay in NEMO_HOME; only the weights move). Set MODEL_DIR
-# to override; prepare.sh/start.sh refuse RAM-backed overrides either way.
+# Default: $NEMO_HOME/models — NEMO_HOME already relocates off RAM-backed
+# repos (see above), so this is normally persistent; if an explicit NEMO_HOME
+# is itself RAM-backed, the first disk-backed candidate below wins for the
+# weights. Set MODEL_DIR to override; prepare.sh/start.sh refuse RAM-backed
+# overrides either way.
 
 fs_type_of() {   # fs type of $1 (nearest existing ancestor if not created yet)
     local p=${1:-/}
@@ -48,6 +50,25 @@ fs_type_of() {   # fs type of $1 (nearest existing ancestor if not created yet)
     stat -f -c %T "${p:-/}" 2>/dev/null || echo unknown
 }
 is_ram_backed() { case "$(fs_type_of "$1")" in tmpfs|ramfs) return 0 ;; *) return 1 ;; esac; }
+
+# --- NEMO_HOME resolution (see the top of the file) ---------------------------
+# The relocated root keeps the in-repo shape (logs/, hf-cache/, models/),
+# so MODEL_DIR = $NEMO_HOME/models lands on the same path the old
+# MODEL_DIR-only relocation used — existing verified checkpoints carry over
+# without a re-download or migration.
+if [ -z "${NEMO_HOME:-}" ]; then
+    NEMO_HOME=$REPO_ROOT/runtime
+    if is_ram_backed "$NEMO_HOME"; then
+        for cand in "${HOME:-/root}/.local/share/nemochonk" "/var/tmp/nemochonk"; do
+            if mkdir -p "$cand" 2>/dev/null && ! is_ram_backed "$cand"; then
+                NEMO_HOME=$cand
+                break
+            fi
+        done
+    fi
+fi
+LOG_DIR=${LOG_DIR:-$NEMO_HOME/logs}
+HF_CACHE=${HF_CACHE:-$NEMO_HOME/hf-cache}
 
 WEIGHTS_DISK_ROOT=""
 if [ -z "${MODEL_DIR:-}" ] && is_ram_backed "$NEMO_HOME"; then

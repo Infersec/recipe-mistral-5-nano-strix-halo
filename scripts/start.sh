@@ -11,6 +11,11 @@
 #
 # Extra `vllm serve` flags can be passed after `--`:
 #   ./scripts/start.sh -- --enforce-eager
+# Some callers invoke this script as `sh scripts/<name>.sh` (dash), which
+# bypasses the shebang — dash rejects BASH_SOURCE / `source` / arrays.
+# Re-exec under bash before any bashism runs.
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
+
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"

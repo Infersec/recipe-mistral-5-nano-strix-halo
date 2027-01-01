@@ -5,6 +5,11 @@
 # stop.sh additionally waits for the removal to complete, dumps the final
 # server log to $LOG_DIR, verifies the port is closed and that no container
 # with our name remains. Idempotent: stopping a stopped server exits 0.
+# Some callers invoke this script as `sh scripts/<name>.sh` (dash), which
+# bypasses the shebang — dash rejects BASH_SOURCE / `source` / arrays.
+# Re-exec under bash before any bashism runs.
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
+
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"

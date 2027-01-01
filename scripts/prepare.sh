@@ -6,13 +6,20 @@
 #                                    checkpoint from Hugging Face
 #   scripts/prepare.sh --apply-gtt   additionally raise GTT to ~124 GiB via
 #                                    kernel boot args (sudo; reboot after)
-#   scripts/prepare.sh --force       rebuild the image even if it exists
+#   scripts/prepare.sh --force       rebuild the image even if it is up to date
+#                                    (it also rebuilds automatically whenever
+#                                    Dockerfile or patches/* change)
 #
 # Every step is idempotent — re-running skips what is already done.
 #
 # Env: BASE_IMAGE (default vllm/vllm-openai-rocm:nightly; pin with
 #      vllm/vllm-openai-rocm@sha256:…), IMAGE_NAME, MODEL_DIR, MODEL_REPO,
 #      NEMO_HOME, HF_TOKEN (public repo; token optional)
+# Some callers invoke this script as `sh scripts/<name>.sh` (dash), which
+# bypasses the shebang — dash rejects BASH_SOURCE / `source` / arrays.
+# Re-exec under bash before any bashism runs.
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
+
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -99,6 +106,9 @@ done
 # hold explicit overrides to the same standard.
 if [ "$MODEL_DIR_SOURCE" = "relocated" ]; then
     ok "weights: repo is on $(fs_type_of "$REPO_ROOT") (RAM-backed) — default moved to $MODEL_DIR"
+elif [ "$NEMO_HOME" != "$REPO_ROOT/runtime" ]; then
+    ok "runtime: repo is on $(fs_type_of "$REPO_ROOT") (RAM-backed) — NEMO_HOME moved to $NEMO_HOME (compile cache and logs survive /tmp wipes)"
+    ok "weights: $MODEL_DIR"
 else
     ok "weights: $MODEL_DIR"
 fi
@@ -159,16 +169,29 @@ fi
 log ""
 log "== 2/3 serving image ($IMAGE_NAME) =="
 # =============================================================================
-if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1 && [ "$FORCE_IMAGE" -ne 1 ]; then
-    ok "image already built (rebuild with: scripts/prepare.sh --force)"
+# The image bakes this repo's patches, so an existence check is not enough:
+# a patch change must rebuild, or a fix silently never deploys (the 2027-01-01
+# hunk-7 routing change would have needed a manual --force forever). Stamp the
+# image with a hash of the build inputs (Dockerfile + patches/*) and rebuild
+# whenever it changes; --force always rebuilds.
+RECIPE_INPUTS_HASH=$( { cat "$REPO_ROOT/Dockerfile"; cat "$REPO_ROOT"/patches/* 2>/dev/null || true; } | sha256sum | cut -c1-16 )
+baked_inputs=$(docker image inspect "$IMAGE_NAME" --format '{{index .Config.Labels "recipe.inputs"}}' 2>/dev/null || true)
+image_present=0
+if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then image_present=1; fi
+
+if [ "$image_present" -eq 1 ] && [ "$FORCE_IMAGE" -ne 1 ] && [ "$baked_inputs" = "$RECIPE_INPUTS_HASH" ]; then
+    ok "image already built and up to date (recipe inputs $RECIPE_INPUTS_HASH)"
 else
+    if [ "$image_present" -eq 1 ] && [ "$FORCE_IMAGE" -ne 1 ]; then
+        log "  recipe inputs changed (image has '${baked_inputs:-no stamp}', repo has '$RECIPE_INPUTS_HASH') — rebuilding"
+    fi
     require_cmd docker
     log "  pulling base image (~39 GB, one-time): $BASE_IMAGE"
     docker pull "$BASE_IMAGE"
     digest=$(docker inspect -f '{{index .RepoDigests 0}}' "$BASE_IMAGE" 2>/dev/null || echo "$BASE_IMAGE")
     log "  base: $digest"
     log "  building (applies the Mistral 5 ROCm patch; fails loudly on drift)..."
-    docker build --build-arg VLLM_IMAGE="$BASE_IMAGE" -t "$IMAGE_NAME" "$REPO_ROOT"
+    docker build --label "recipe.inputs=$RECIPE_INPUTS_HASH" --build-arg VLLM_IMAGE="$BASE_IMAGE" -t "$IMAGE_NAME" "$REPO_ROOT"
     log "  verifying..."
     docker run --rm --entrypoint python "$IMAGE_NAME" - <<'PY' >/dev/null
 import vllm

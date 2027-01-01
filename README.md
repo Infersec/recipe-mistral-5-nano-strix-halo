@@ -97,6 +97,22 @@ python3 eval/concurrency.py --clients 16   # the headline number: aggregate tok/
   on-device re-measurement (`eval/suite.sh`, `patches/numtest.py`); the
   sync-free reader also makes FULL decode graph capture theoretically
   legal again, but PIECEWISE stays the validated default.
+- **Engine-cycle robustness (2027-01-01)**: all scripts re-exec under bash
+  when started via a direct `sh scripts/<name>.sh` (the conduit's
+  `sh -c` form honors the shebang, but a literal dash invocation died at
+  the first bashism), and `prepare.sh` stamps the image with a hash of its
+  build inputs and rebuilds automatically when `Dockerfile`/`patches/*`
+  change — an existence-only check would serve a stale patch set forever.
+  Both surfaced while diagnosing a conduit engine restart that failed with
+  `scripts/stop.sh: not found`: systemd-tmpfiles' 10-day `/tmp` cleanup
+  had wiped the conduit's clone while the server kept serving, and the
+  conduit reported "Engine process stopped" regardless.
+- **Persistent runtime state (2027-01-01)**: `NEMO_HOME` — the Inductor
+  compile cache, serve logs and HF cache — now relocates off RAM-backed
+  repos to `~/.local/share/nemochonk/runtime`, mirroring the `MODEL_DIR`
+  relocation. The conduit's `/tmp` clone being wiped every ~10 days used to
+  destroy the compile cache too, turning each next start into a 15-40 min
+  cold compile instead of a ~2 min warm start (and losing all serve logs).
 - **2026-12-21 quality fix**: until `9cc7f40`, the DSA indexer's K-cache was
   written block-flat (`NORMAL`) but unshuffled again by the AITER-off ROCm
   fallback, silently corrupting all indexer logits and top-k — long-context
