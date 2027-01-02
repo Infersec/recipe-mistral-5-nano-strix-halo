@@ -1,0 +1,57 @@
+diff --git a/cache.hpp b/cache.hpp
+index c136f42..50b7e4c 100644
+--- a/cache.hpp
++++ b/cache.hpp
+@@ -7,10 +7,7 @@ namespace gufo::nano_ext {
+ // One execution row. Gufo owns the checkpoint budget and policy. Each private
+ // image captures recurrent state, K/V, indexer keys and the decode frontier.
+ struct Row final : cache::Slot {
+-    std::shared_ptr<std::atomic_bool> busy;
+     size_t position=0, target=0;
+-    explicit Row(std::shared_ptr<std::atomic_bool> b):busy(std::move(b)){}
+-    ~Row() override {busy->store(false);}
+     bool IsValid()const noexcept override {return true;}
+ };
+ struct Session final : ext::TextRunnerState {
+@@ -28,7 +25,6 @@ struct Sync final : cache::Stream {
+ };
+ class Cache final : public cache::Adapter {
+     std::shared_ptr<nano::Engine> engine;
+-    std::shared_ptr<std::atomic_bool> busy=std::make_shared<std::atomic_bool>(false);
+     cache::ComponentDescriptor descriptor;
+ public:
+@@ -38,8 +34,7 @@ public:
+         auto id=std::string(engine->has_mtp()?"nano-q8-mtp-1:":"nano-q8-1:")+std::to_string(engine->state_bytes());return {id.begin(),id.end()};
+     }
+     std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard&)override {
+-        if(busy->exchange(true))throw cache::ResourceExhausted();
+-        return std::make_unique<Row>(busy);
++        return std::make_unique<Row>();
+     }
+     std::vector<cache::ComponentPosition> Positions(const cache::Slot &s)const override{return {{{1},dynamic_cast<const Row&>(s).position}};}
+     std::vector<cache::Rows> PlanPrefill(const cache::Slot&,cache::Rows first,cache::Rows end)const override{
+diff --git a/provider.cpp b/provider.cpp
+index 91f3568..ab8b3c2 100644
+--- a/provider.cpp
++++ b/provider.cpp
+@@ -205,8 +205,10 @@ class Runner final : public ext::TextModelRunner {
+         return img.embd;
+     }
+ public:
++    size_t session_count=1;
+     explicit Runner(const ext::TextRunnerOptions &o):capacity(o.max_context?o.max_context:32768){
+-        if(capacity>262144 || o.session_count!=1)throw std::invalid_argument("Nano requires one session and context <=262144");
++        if(capacity>262144 || o.session_count<1 || o.session_count>8)throw std::invalid_argument("Nano supports 1-8 sessions and context <=262144");
++        session_count=static_cast<size_t>(o.session_count);
+         if(!o.disk_cache.directory.empty())throw std::invalid_argument("Nano supports RAM cache only");
+         auto mp=llama_model_default_params();mp.vocab_only=true;mp.n_gpu_layers=0;
+         vocab_model.reset(llama_model_load_from_file(o.model_path.c_str(),mp));
+@@ -248,7 +250,7 @@ public:
+     }
+     ext::TextRunnerResourceClaim ResourceClaim()const override{
+         const size_t sb=engine->state_bytes();
+-        const size_t snap_cap=std::max(2*sb,std::min(4*sb,size_t(8ull<<30)))+(64ull<<20);
++        const size_t snap_cap=std::min(session_count*sb,size_t(16ull<<30))+(64ull<<20);
+         return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=sb,
+           .temporary_scratch_bytes=2048ull<<20,.retained_snapshot_capacity_bytes=snap_cap};
+     }

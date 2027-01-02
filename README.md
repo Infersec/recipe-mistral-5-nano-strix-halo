@@ -61,6 +61,16 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `GRAPHS` | `1` | PIECEWISE decode CUDA graphs (`0` = compile only, no graphs) |
 | `BASE_IMAGE` | `…rocm:nightly` | pin with `…@sha256:<digest>` |
 
+## Alternative engine: Gufo (GGML / ROCm HIP)
+
+The same checkpoint can be served by [`gufo/`](gufo/README.md) — MXFP4
+experts kept lossless with a Q8_0 dense trunk on a C++/GGML ROCm stack with
+MTP-3 and vision. On the same 8060S it sustains **~36 tok/s single-stream
+decode (4-8.5x the vLLM stack, beating a DGX Spark's vLLM at short/32K
+context)** with exact needle retrieval and working vision. Concurrency is
+time-sliced 1-8 sessions via this repo's multi-session patch. See
+`gufo/README.md` for measurements, constraints and usage.
+
 ## Test and measure
 
 ```bash
