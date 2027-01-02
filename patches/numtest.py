@@ -79,7 +79,14 @@ def run(block_size, next_n):
     # host-sync-free, the same kernel gfx942/950 use for NORMAL caches.
     # Called with the dispatcher's exact shapes (4-D q, [B] block tables,
     # per-row context lens); must match the ground truth on a NORMAL cache.
+    # The kernel allocates its output through vLLM's WorkspaceManager, which
+    # the engine initializes at startup — a standalone run must init it too.
     if hasattr(M, "rocm_fp8_paged_mqa_logits_triton"):
+        from vllm.v1.worker.workspace import init_workspace_manager
+        try:
+            init_workspace_manager(torch.device(dev))
+        except Exception:
+            pass  # already initialized (engine context)
         out = M.rocm_fp8_paged_mqa_logits_triton(q, kv_n, w, cl2, bt, MAXLEN).cpu()
         d = (out - T).abs()
         maxd = d[valid].max().item()
