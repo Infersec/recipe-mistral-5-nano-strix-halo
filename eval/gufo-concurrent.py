@@ -61,8 +61,9 @@ def run_client(idx: int, gw: str, model: str, gen: int, filler_words: int,
                 if not ch:
                     continue
                 delta = ch[0].get("delta", {}) or {}
-                if delta.get("content"):
-                    content.append(delta["content"])
+                if delta.get("content") or delta.get("reasoning_content"):
+                    if delta.get("content"):
+                        content.append(delta["content"])
                     ntok += 1
                     if t_first is None:
                         t_first = time.time()
