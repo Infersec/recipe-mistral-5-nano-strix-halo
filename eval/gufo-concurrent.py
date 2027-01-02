@@ -26,12 +26,17 @@ WORDS = ["alpha","bravo","charlie","delta","echo","foxtrot","golf","hotel","indi
 
 
 def run_client(idx: int, gw: str, model: str, gen: int, filler_words: int,
-               results: list) -> None:
+               results: list, words: int = 0) -> None:
     rng = random.Random(1000 + idx)
     code = f"NEEDLE-{idx}-" + "".join(rng.choice("ABCDEF0123456789") for _ in range(6))
     filler = " ".join(rng.choice(WORDS) for _ in range(filler_words))
-    prompt = (f"{filler} The secret code is {code}. {filler}\n\n"
-              f"What is the secret code? Reply with only the code.")
+    if words:
+        prompt = (f"{filler} The secret code is {code}. {filler}\n\n"
+                  f"What is the secret code? State the code first, then write a "
+                  f"~{words}-word story about a spy who uses it.")
+    else:
+        prompt = (f"{filler} The secret code is {code}. {filler}\n\n"
+                  f"What is the secret code? Reply with only the code.")
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -80,11 +85,14 @@ def main() -> int:
     ap.add_argument("--filler", type=int, default=400, help="filler words per prompt (~500 tok)")
     ap.add_argument("--gw", default="http://localhost:8732/v1/chat/completions")
     ap.add_argument("--model", default="nemochonk-nano")
+    ap.add_argument("--words", type=int, default=0,
+                    help="ask for a ~N-word story so generation runs long (throughput mode)")
     args = ap.parse_args()
 
     results: list = [None] * args.clients
     threads = [threading.Thread(target=run_client,
-                                args=(i, args.gw, args.model, args.gen, args.filler, results))
+                                args=(i, args.gw, args.model, args.gen, args.filler, results,
+                                      args.words))
                for i in range(args.clients)]
     t0 = time.time()
     for t in threads:
