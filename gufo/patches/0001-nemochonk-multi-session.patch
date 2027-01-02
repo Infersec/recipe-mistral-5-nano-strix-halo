@@ -20,6 +20,7 @@ index c136f42..50b7e4c 100644
 -    std::shared_ptr<std::atomic_bool> busy=std::make_shared<std::atomic_bool>(false);
      cache::ComponentDescriptor descriptor;
  public:
+     explicit Cache(std::shared_ptr<nano::Engine> e):engine(std::move(e)),descriptor{.id={1},.layout_version=1,.kind=cache::ComponentKind::kPrivateState,.state_bytes=engine->state_bytes()}{}
 @@ -38,8 +34,7 @@ public:
          auto id=std::string(engine->has_mtp()?"nano-q8-mtp-1:":"nano-q8-1:")+std::to_string(engine->state_bytes());return {id.begin(),id.end()};
      }
