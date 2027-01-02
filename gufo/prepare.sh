@@ -138,6 +138,7 @@ else
 fi
 if [ ! -e "$GUFO_HOME/nlohmann-root/include/nlohmann/json.hpp" ]; then
     (cd "$DEPS" && apt-get download nlohmann-json3-dev >/dev/null 2>&1 && dpkg -x nlohmann-json3-dev*.deb nlohmann/)
+    mkdir -p "$GUFO_HOME/nlohmann-root"
     ln -sfn "$(readlink -f "$DEPS/nlohmann/usr/include")" "$GUFO_HOME/nlohmann-root/include"
     ok "nlohmann headers extracted"
 else
