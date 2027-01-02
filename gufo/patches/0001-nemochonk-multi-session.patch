@@ -1,29 +1,72 @@
 diff --git a/cache.hpp b/cache.hpp
-index c136f42..50b7e4c 100644
+index c136f42..d659d14 100644
 --- a/cache.hpp
 +++ b/cache.hpp
-@@ -7,10 +7,7 @@ namespace gufo::nano_ext {
+@@ -2,22 +2,26 @@
+ #include "nano.hpp"
+ #include <gufo/ext/text.hpp>
+ #include <atomic>
++#include <cstring>
++#include <mutex>
++#include <vector>
+ 
+ namespace gufo::nano_ext {
  // One execution row. Gufo owns the checkpoint budget and policy. Each private
  // image captures recurrent state, K/V, indexer keys and the decode frontier.
++// With the multi-session patch a row also owns its swap buffer: the single
++// engine holds at most one live row at a time, and Cache::activate() swaps
++// states (save outgoing, restore incoming) around every engine touch.
  struct Row final : cache::Slot {
 -    std::shared_ptr<std::atomic_bool> busy;
++    std::vector<std::byte> state;
      size_t position=0, target=0;
 -    explicit Row(std::shared_ptr<std::atomic_bool> b):busy(std::move(b)){}
 -    ~Row() override {busy->store(false);}
      bool IsValid()const noexcept override {return true;}
  };
  struct Session final : ext::TextRunnerState {
-@@ -28,7 +25,6 @@ struct Sync final : cache::Stream {
+     Row &row;
+     std::shared_ptr<const ext::TextPromptContext> prompt_ctx;
+     explicit Session(Row &r):row(r){}
+-    void Invalidate()noexcept override {row.position=0;prompt_ctx.reset();}
++    void Invalidate()noexcept override {row.position=0;row.state.clear();prompt_ctx.reset();}
+ };
+ struct Completed final : cache::CompletionSignal {
+     bool Ready()const noexcept override {return true;}
+@@ -28,7 +32,8 @@ struct Sync final : cache::Stream {
  };
  class Cache final : public cache::Adapter {
      std::shared_ptr<nano::Engine> engine;
 -    std::shared_ptr<std::atomic_bool> busy=std::make_shared<std::atomic_bool>(false);
++    mutable std::recursive_mutex mu;
++    mutable Row *live=nullptr;
      cache::ComponentDescriptor descriptor;
  public:
      explicit Cache(std::shared_ptr<nano::Engine> e):engine(std::move(e)),descriptor{.id={1},.layout_version=1,.kind=cache::ComponentKind::kPrivateState,.state_bytes=engine->state_bytes()}{}
-@@ -38,8 +34,7 @@ public:
+@@ -37,9 +42,28 @@ public:
+     cache::Identity CompatibilityIdentity()const override{
          auto id=std::string(engine->has_mtp()?"nano-q8-mtp-1:":"nano-q8-1:")+std::to_string(engine->state_bytes());return {id.begin(),id.end()};
      }
++    // Engine serialization guard: every runner method that touches the
++    // engine takes this first (recursive, so DecodeStep can hold it across
++    // its draft/verify/commit sub-calls which also guard themselves).
++    std::unique_lock<std::recursive_mutex> guard()const{return std::unique_lock<std::recursive_mutex>(mu);}
++    // Make the engine hold this row's state. Called under guard() by
++    // every engine-touching runner method; concurrent requests therefore
++    // serialize on the single engine with state swapped at round boundaries.
++    void activate(Row &r)const{
++        if(live==&r)return;
++        if(live){
++            if(live->state.size()!=engine->state_bytes())live->state.resize(engine->state_bytes());
++            engine->save(live->state);
++            live->position=engine->position();
++        }
++        if(r.position>0){
++            if(r.state.size()!=engine->state_bytes())r.state.resize(engine->state_bytes());
++            engine->load(r.state,r.position);
++        }else engine->reset();
++        live=&r;
++    }
      std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard&)override {
 -        if(busy->exchange(true))throw cache::ResourceExhausted();
 -        return std::make_unique<Row>(busy);
@@ -31,11 +74,91 @@ index c136f42..50b7e4c 100644
      }
      std::vector<cache::ComponentPosition> Positions(const cache::Slot &s)const override{return {{{1},dynamic_cast<const Row&>(s).position}};}
      std::vector<cache::Rows> PlanPrefill(const cache::Slot&,cache::Rows first,cache::Rows end)const override{
+@@ -50,20 +74,65 @@ public:
+         auto &r=dynamic_cast<Row&>(s);r.position=0;r.target=rows.empty()?0:rows[0].valid_rows;
+     }
+     cache::Completion CapturePrivate(const cache::Slot &s,cache::ComponentId,std::span<std::byte> bytes,cache::Stream&)override {
+-        if(dynamic_cast<const Row&>(s).position!=engine->position()) throw std::logic_error("stale Nano checkpoint");
+-        engine->save(bytes);return cache::Completion(std::make_unique<Completed>());
++        auto &r=dynamic_cast<const Row&>(s);
++        std::lock_guard<std::recursive_mutex> lock(mu);
++        if(live==&r){
++            engine->save(bytes);
++        }else if(r.state.size()==bytes.size()){
++            std::memcpy(bytes.data(),r.state.data(),bytes.size());
++        }else if(r.position!=0){
++            throw std::logic_error("stale Nano checkpoint");
++        }
++        return cache::Completion(std::make_unique<Completed>());
+     }
+     cache::Completion LoadPrivate(cache::Slot &s,cache::ComponentId,std::span<const std::byte> bytes,cache::Stream&)override {
+-        auto &r=dynamic_cast<Row&>(s);engine->load(bytes,r.target);r.position=r.target;return cache::Completion(std::make_unique<Completed>());
++        auto &r=dynamic_cast<Row&>(s);
++        std::lock_guard<std::recursive_mutex> lock(mu);
++        engine->load(bytes,r.target);
++        r.position=r.target;
++        if(r.state.size()!=bytes.size())r.state.resize(bytes.size());
++        std::memcpy(r.state.data(),bytes.data(),bytes.size());
++        live=&r;
++        return cache::Completion(std::make_unique<Completed>());
+     }
+     cache::Completion CopyRowsOut(const cache::Slot&,cache::ComponentId,cache::Rows,cache::Rows,std::span<std::byte>,cache::Stream&)override{throw std::logic_error("no append rows");}
+     cache::Completion CopyRowsIn(cache::Slot&,cache::ComponentId,cache::Rows,cache::Rows,std::span<const std::byte>,cache::Stream&)override{throw std::logic_error("no append rows");}
+     bool Validate(cache::Slot &s,std::span<const cache::ComponentPosition> rows)override{return rows.size()==1 && rows[0]==Positions(s)[0];}
+-    bool Invalidate(cache::Slot &s)noexcept override{static_cast<Row&>(s).position=0;return true;}
++    bool Invalidate(cache::Slot &s)noexcept override{
++        auto &r=static_cast<Row&>(s);
++        if(live==&r)live=nullptr;
++        r.position=0;r.state.clear();
++        return true;
++    }
++};
++
++// ComponentCacheResources::adapter is a unique_ptr<Adapter>, but the runner
++// must keep the same Cache alive for activate()/guard(). CacheHolder owns it
++// through a shared_ptr (also anchored via ComponentCacheResources::owner)
++// and forwards every adapter call.
++class CacheHolder final : public cache::Adapter {
++    std::shared_ptr<Cache> inner;
++public:
++    explicit CacheHolder(std::shared_ptr<Cache> c):inner(std::move(c)){}
++    cache::Capabilities GetCapabilities()const override{return inner->GetCapabilities();}
++    std::span<const cache::ComponentDescriptor> Components()const override{return inner->Components();}
++    cache::Identity CompatibilityIdentity()const override{return inner->CompatibilityIdentity();}
++    std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard &g)override{return inner->CreateSlot(g);}
++    std::vector<cache::ComponentPosition> Positions(const cache::Slot &s)const override{return inner->Positions(s);}
++    std::vector<cache::Rows> PlanPrefill(const cache::Slot &s,cache::Rows f,cache::Rows e)const override{return inner->PlanPrefill(s,f,e);}
++    void BeginRestore(cache::Slot &s,std::span<const cache::ComponentPosition> r)override{inner->BeginRestore(s,r);}
++    cache::Completion CapturePrivate(const cache::Slot &s,cache::ComponentId id,std::span<std::byte> b,cache::Stream &st)override{return inner->CapturePrivate(s,id,b,st);}
++    cache::Completion LoadPrivate(cache::Slot &s,cache::ComponentId id,std::span<const std::byte> b,cache::Stream &st)override{return inner->LoadPrivate(s,id,b,st);}
++    cache::Completion CopyRowsOut(const cache::Slot &s,cache::ComponentId id,cache::Rows a,cache::Rows b,std::span<std::byte> d,cache::Stream &st)override{return inner->CopyRowsOut(s,id,a,b,d,st);}
++    cache::Completion CopyRowsIn(cache::Slot &s,cache::ComponentId id,cache::Rows a,cache::Rows b,std::span<const std::byte> d,cache::Stream &st)override{return inner->CopyRowsIn(s,id,a,b,d,st);}
++    bool Validate(cache::Slot &s,std::span<const cache::ComponentPosition> r)override{return inner->Validate(s,r);}
++    bool Invalidate(cache::Slot &s)noexcept override{return inner->Invalidate(s);}
+ };
+-inline auto resources(cache::ResourceLedger& ledger,std::shared_ptr<nano::Engine> engine){
++
++inline auto resources(cache::ResourceLedger&ledger,std::shared_ptr<Cache> cache){
+     auto r=std::make_unique<ext::ComponentCacheResources>();
+-    r->adapter=std::make_unique<Cache>(std::move(engine));
++    r->owner=cache;
++    r->adapter=std::make_unique<CacheHolder>(std::move(cache));
+     r->stream=[] {return std::make_unique<Sync>();};
+     r->allocate=[&ledger](const cache::PayloadRequest &request)->cache::ComponentCaptureBuffer{
+         auto claim=std::make_shared<cache::ResourceReservation>(ledger.Reserve(request.category,request.bytes));
 diff --git a/provider.cpp b/provider.cpp
-index 91f3568..ab8b3c2 100644
+index 91f3568..5e10510 100644
 --- a/provider.cpp
 +++ b/provider.cpp
-@@ -205,8 +205,10 @@ class Runner final : public ext::TextModelRunner {
+@@ -78,6 +78,7 @@ class Runner final : public ext::TextModelRunner {
+     uint32_t capacity;
+     uint32_t draft_limit=0;
+     std::shared_ptr<nano::Engine> engine;
++    std::shared_ptr<Cache> cache_adapter;
+     Tokens tokenize(View text,bool control)const{
+         if(text.empty())return {};
+         if(text.size()>size_t(INT32_MAX-2))throw std::length_error("oversize prompt");
+@@ -205,8 +206,10 @@ class Runner final : public ext::TextModelRunner {
          return img.embd;
      }
  public:
@@ -47,12 +170,70 @@ index 91f3568..ab8b3c2 100644
          if(!o.disk_cache.directory.empty())throw std::invalid_argument("Nano supports RAM cache only");
          auto mp=llama_model_default_params();mp.vocab_only=true;mp.n_gpu_layers=0;
          vocab_model.reset(llama_model_load_from_file(o.model_path.c_str(),mp));
-@@ -248,7 +250,7 @@ public:
+@@ -222,6 +225,7 @@ public:
+             throw std::invalid_argument("Nano supports only --speculative mtp or off");
+         }
+         engine=std::make_shared<nano::Engine>(o.model_path,capacity,mtp_path);
++        cache_adapter=std::make_shared<Cache>(engine);
+         if(!o.vision_model_path.empty()){
+             auto vp=mtmd_context_params_default();
+             vp.use_gpu=true;
+@@ -248,8 +252,8 @@ public:
      }
      ext::TextRunnerResourceClaim ResourceClaim()const override{
          const size_t sb=engine->state_bytes();
 -        const size_t snap_cap=std::max(2*sb,std::min(4*sb,size_t(8ull<<30)))+(64ull<<20);
-+        const size_t snap_cap=std::min(session_count*sb,size_t(16ull<<30))+(64ull<<20);
-         return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=sb,
+-        return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=sb,
++        const size_t snap_cap=std::min((session_count+1)*sb,size_t(24ull<<30))+(64ull<<20);
++        return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=2*sb,
            .temporary_scratch_bytes=2048ull<<20,.retained_snapshot_capacity_bytes=snap_cap};
      }
+     std::vector<ext::TextExecutionPlan> SupportedPlans()const override{return {{.kind=ext::TextExecutionPlanKind::kSerial,.physical_width=1}};}
+@@ -300,17 +304,19 @@ public:
+     std::string Decode(std::span<const Token> tokens)const override{
+         std::string s;for(auto t:tokens)s+=piece(t);return s;
+     }
+-    std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(cache::ResourceLedger&ledger,size_t)const override{return resources(ledger,engine);}
++    std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(cache::ResourceLedger&ledger,size_t)const override{return resources(ledger,cache_adapter);}
+     std::unique_ptr<ext::TextRunnerState> BindComponentState(cache::Adapter&,cache::Slot &s)const override{return std::make_unique<Session>(dynamic_cast<Row&>(s));}
+     void ReconcileComponentState(ext::TextRunnerState &s,size_t pos)const override{
+-        if(pos==0)engine->reset();
+-        if(engine->position()!=pos)throw std::logic_error("Nano restore position mismatch");
++        // The engine holds whichever row was last activated; a session whose
++        // snapshot the core restored via LoadPrivate is already live there.
+         dynamic_cast<Session&>(s).row.position=pos;
+     }
+     ext::TextPrefillStep Prefill(ext::TextRunnerState&s,std::span<const Token> prompt,size_t offset,size_t max_tokens)const override{
+         auto &sess=dynamic_cast<Session&>(s);
+         auto &row=sess.row;
+-        if(!offset && engine->position())engine->reset();
++        if(!offset)row.position=0;
++        auto guard=cache_adapter->guard();
++        cache_adapter->activate(row);
+         if(offset!=engine->position()||offset>=prompt.size())throw std::logic_error("Nano prefill position mismatch");
+         const size_t total=std::min({max_tokens,prompt.size()-offset,size_t(nano::batch_size)});
+         const auto *pctx=dynamic_cast<const NanoPromptContext*>(sess.prompt_ctx.get());
+@@ -346,15 +352,22 @@ public:
+         return {.consumed_tokens=total,.decode_ready=end==prompt.size()};
+     }
+     ext::TextDecodeSelection SelectNext(ext::TextRunnerState&s,sampling::SamplerState &sampler)const override{
+-        auto logits=engine->logits();
++        auto guard=cache_adapter->guard();
++        cache_adapter->activate(dynamic_cast<Session&>(s).row);
++        const auto logits_view=engine->logits();
++        std::vector<float> logits(logits_view.begin(),logits_view.end());
+         auto token=static_cast<Token>(sampler.Sample(logits));
+         bool stop=s.stop_at_eos()&&llama_vocab_is_eog(vocab,token);
+         return {.stop=stop,.token=token,.piece=stop?std::string{}:piece(token),.logprobs=sampling::CollectLogprobs(logits,token,sampler.config().logprobs)};
+     }
+     void Advance(ext::TextRunnerState&s,Token token)const override{
++        auto guard=cache_adapter->guard();
++        cache_adapter->activate(dynamic_cast<Session&>(s).row);
+         int32_t id=token;engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
+     }
+     ext::TextDecodeStep DecodeStep(ext::TextRunnerState&s,size_t max_tokens,sampling::SamplerState&sampler)const override{
++        auto guard=cache_adapter->guard();
++        cache_adapter->activate(dynamic_cast<Session&>(s).row);
+         if(!engine->has_mtp()||draft_limit==0||max_tokens<=1||engine->position()+1>=capacity) {
+             return ext::TextModelRunner::DecodeStep(s,max_tokens,sampler);
+         }

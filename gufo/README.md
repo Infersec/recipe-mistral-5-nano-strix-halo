@@ -28,24 +28,45 @@ host overhead, not hardware — see the root README.
 ## Multi-session (this repo's patch)
 
 Upstream gufochonk hard-codes **one** session. `patches/0001-nemochonk-multi-session.patch`
-lifts that to **1-8**: the runner accepts `--sessions N`, the component cache
-may create one state row per session (the single `busy` slot guard is
-removed), and the retained-snapshot claim scales with the session count.
+lifts that to **1-8** and makes it actually correct under concurrency:
 
-Concurrency is **time-sliced through the single engine**: Gufo's scheduler
-round-robins the live requests, swapping the engine state (KV + recurrent +
-indexer, ~11.25 KB/token) between them via the component cache. Decode work
-per switch is a full state save+restore, so per-session throughput degrades
-with the number of *simultaneously generating* streams; aggregate stays near
-the single-stream rate. Measure your workload with
-`eval/gufo-concurrent.py` before choosing SESSIONS.
+- the runner accepts `--sessions N` (1-8) and scales its snapshot claim,
+- each session owns a swap buffer (its KV + recurrent + indexer state), and
+- every engine-touching call goes through `Cache::activate()` under a
+  recursive mutex: the single engine holds at most one live session's state,
+  and concurrent requests serialize on it with state saved/restored at
+  round boundaries (the engine's snapshot/reload is MTP-safe by the
+  upstream author's own verification).
+
+Concurrent requests no longer corrupt each other (verified 8/8 needles at 8
+simultaneous streams), but throughput is **time-sliced serial + swap-bound**:
+
+| clients | CTX | per-user | aggregate |
+|---|---|---|---|
+| 1 | 131072 | 35.7 tok/s | 35.7 |
+| 2 | 131072 | ~4.0 tok/s | 7.8 |
+| 4 | 131072 | ~2.2 tok/s | 8.2 |
+| 4 | 32768 | ~4.8 tok/s | 17.1 |
+| 8 | 32768 | ~2-3 tok/s | 15.5 |
+
+Each session switch pays a full state save+restore (~11.25 KB/token: ~0.4 GB
+at 32K, ~1.5 GB at 131K), so `GUFO_CTX` is the main throughput lever under
+load and aggregate settles near half the single-stream rate. Real batched
+multi-sequence decode (one forward for all live sessions — the
+[warpgrid](https://github.com/cglab-public/warpgrid/pull/182) c=4 HIP-graph
+numbers show ~60 tok/s aggregate) remains upstream engine work.
 
 - `SESSIONS` (default 4): concurrent request slots, 1-8
-- `GUFO_CTX` (default 131072): per-session context, ≤ 262144; state swap cost
-  scales with it (~0.4 GB @ 32K, ~1.5 GB @ 131K, ~3.1 GB @ 262K)
+- `GUFO_CTX` (default 131072): per-session context, ≤ 262144
 - `GUFO_PORT` (default 8732): vLLM owns :8000; the two engines cannot share
   the GPU — stop one before starting the other
 - `MTP` (default 1): MTP depth-3 (measured ~61-66% acceptance)
+
+**Prompt-shape caveat (single- and multi-session alike):** long-form or
+multi-part requests can drive the model's reasoning to the token limit
+without ever emitting content (verified reproducible solo; the story runs
+inside `[THINK]`). Focused questions answer immediately — raise
+`max_tokens` for essay-style tasks.
 
 ## Usage
 
